@@ -552,6 +552,8 @@ def test_locked_server_still_gets_what_the_login_shell_loads(registry, tmp_path,
     (home / ".bash_profile").write_text(f'export FOO=profile\nexport PATH="{node}:$PATH"\n')
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.delenv("FOO", raising=False)
+    # run mode starts `python -m mcp_deepfreeze`, which isn't installed in the test environment
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1] / "src"))
     orig = {
         "plain": {"command": "bash", "args": ["-lc", "npx -y env-mcp-server --root '/a b'"]},
         "assign": {"command": "bash", "args": ["-lc", "FOO='o k' npx -y env-mcp-server"]},
