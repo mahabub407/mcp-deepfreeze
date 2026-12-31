@@ -16,7 +16,7 @@ from typing import Dict, List, Optional, Tuple
 
 from . import __version__, docker, npm, pypi
 from .config import ClientConfig, ServerEntry
-from .launch import DOCKER, FROZEN, NPM, PYTHON, LaunchSpec, parse
+from .launch import DOCKER, FROZEN, NPM, PYTHON, LaunchSpec, parse, rewrite_original_args
 from .smoke import SmokeResult, smoke_test
 from .util import (FreezeError, data_home, ephemeral_python, iso, manifest_changes, manifest_digest,
                    parse_cooldown, sha256_bytes, slug, tree_digest, tree_manifest, utc_now)
@@ -323,7 +323,7 @@ def original_entry(rec: dict, entry: ServerEntry) -> ServerEntry:
     ocmd, oargs = rec["original"]["command"], list(rec["original"]["args"])
     spec = parse(ocmd, oargs)
     tail = entry.args[len(rec["frozen"]["prefix"]):]
-    return ServerEntry(entry.name, ocmd, oargs[: len(oargs) - len(spec.args)] + list(tail), entry.env, entry.raw)
+    return ServerEntry(entry.name, ocmd, rewrite_original_args(ocmd, oargs, spec, list(tail)), entry.env, entry.raw)
 
 
 def _lock_frozen(cfg: ClientConfig, index: LockIndex, entry: ServerEntry, old: dict, opts: Options) -> Outcome:
@@ -423,9 +423,12 @@ def lock_server(cfg: ClientConfig, index: LockIndex, entry: ServerEntry, opts: O
         "locked_at": iso(utc_now()),
     }
     if kind == DOCKER:
+        raw_idx = spec.options.get("image_index")
+        if raw_idx is None:
+            return Outcome(entry.name, "skipped", "image is started through a shell; pin the digest by hand")
         image = spec.packages[0]
         pinned, digest = docker.resolve(image)
-        idx = int(spec.options["image_index"])  # type: ignore[arg-type]
+        idx = int(raw_idx)  # type: ignore[arg-type]
         new_args = list(entry.args)
         new_args[idx] = pinned
         rec.update({"image": pinned, "digest": digest})
@@ -461,10 +464,18 @@ def lock_server(cfg: ClientConfig, index: LockIndex, entry: ServerEntry, opts: O
     server_args = list(spec.args)
     details = []
     scripts = npm.install_scripts(files) if kind == NPM else []
+    merged_env = dict(entry.env)
+    relock = files is not None and old is not None
+    if spec.env:
+        if relock:
+            for k, v in spec.env.items():
+                merged_env.setdefault(k, v)
+        else:
+            merged_env.update(spec.env)
     smoke = None
     if opts.test:
         log(f"{entry.name}: starting it once to check that it works")
-        smoke = smoke_test(command, prefix + server_args, entry.env, opts.test_timeout)
+        smoke = smoke_test(command, prefix + server_args, merged_env, opts.test_timeout)
         if not smoke.ok:
             outside = _client_fills_in(entry)
             if smoke.timed_out:
@@ -502,9 +513,21 @@ def lock_server(cfg: ClientConfig, index: LockIndex, entry: ServerEntry, opts: O
     else:
         rec.update({"store": str(target), "tree_sha256": tsha})
         new_command, new_args = command, prefix + server_args
+    if spec.env:
+        if relock and "env_before" in (old.get("original") or {}):
+            rec["original"]["env_before"] = old["original"]["env_before"]
+        else:
+            raw_env = entry.raw.get("env") if isinstance(entry.raw, dict) and isinstance(entry.raw.get("env"), dict) else None
+            rec["original"]["env_before"] = {
+                "present": raw_env is not None,
+                "replaced": {k: raw_env[k] for k in spec.env if raw_env is not None and k in raw_env},
+                "added": [k for k in spec.env if raw_env is None or k not in raw_env],
+            }
     rec["frozen"] = {"command": new_command, "prefix": new_args[: len(new_args) - len(server_args)]}
     index.servers[entry.name] = rec
     cfg.set_launch(entry.name, new_command, new_args)
+    if spec.env:
+        cfg.set_env(entry.name, merged_env)
     return Outcome(entry.name, "locked", summary, details, smoke)
 
 
@@ -648,11 +671,18 @@ def restore_server(cfg: ClientConfig, index: LockIndex, name: str) -> Outcome:
         args = [docker.unpin(a) if a == rec["image"] else a for a in entry.args]
         cfg.set_launch(name, entry.command, args)
     else:
-        spec = parse(rec["original"]["command"], rec["original"]["args"])
-        oargs = rec["original"]["args"]
-        head = oargs[: len(oargs) - len(spec.args)]
+        ocmd, oargs = rec["original"]["command"], rec["original"]["args"]
+        spec = parse(ocmd, oargs)
         tail = entry.args[len(rec["frozen"]["prefix"]):] if entry.command == rec["frozen"]["command"] else spec.args
-        cfg.set_launch(name, rec["original"]["command"], head + list(tail))
+        cfg.set_launch(name, ocmd, rewrite_original_args(ocmd, oargs, spec, list(tail)))
+        env_before = rec["original"].get("env_before")
+        if env_before is not None:
+            cur = dict(entry.env)
+            for k in env_before.get("added", []):
+                cur.pop(k, None)
+            for k, v in (env_before.get("replaced") or {}).items():
+                cur[k] = v
+            cfg.set_env(name, cur if (cur or env_before.get("present")) else None)
     del index.servers[name]
     sdir = index.server_dir(name)
     if sdir.exists():

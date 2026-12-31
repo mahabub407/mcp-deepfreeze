@@ -172,6 +172,19 @@ class ClientConfig:
         if self.is_toml:
             self.text = toml_set_launch(self.text, name, command, args)
 
+    def set_env(self, name: str, env: Optional[Dict[str, str]]) -> None:
+        table, _ = self._table()
+        if table is None or name not in table:
+            raise FreezeError(f"Server '{name}' is not in {self.path}")
+        raw = table[name]
+        if env is None:
+            raw.pop("env", None)
+        else:
+            raw["env"] = {str(k): str(v) for k, v in env.items()}
+        self._dirty = True
+        if self.is_toml:
+            self.text = toml_set_env(self.text, name, env)
+
     # ------------------------------------------------------------ save --
     def can_write(self) -> bool:
         return not self.is_jsonc
@@ -195,6 +208,13 @@ class ClientConfig:
             shutil.copy2(self.path, bak)
         if self.is_toml:
             new_text = self.text
+            if sys.version_info >= (3, 11):
+                import tomllib
+
+                try:
+                    tomllib.loads(new_text)
+                except tomllib.TOMLDecodeError as exc:
+                    raise FreezeError(f"Refusing to write invalid TOML to {self.path}: {exc}") from exc
         else:
             indent = _detect_indent(self.text)
             new_text = json.dumps(self.data, indent=indent, ensure_ascii=False)
@@ -232,22 +252,35 @@ def _toml_header_names(name: str) -> List[str]:
     return forms
 
 
-def toml_set_launch(text: str, name: str, command: str, args: List[str]) -> str:
-    """Replace `command` and `args` inside the [mcp_servers.<name>] table, keeping everything else."""
-    lines = text.splitlines(keepends=True)
-    headers = {f"[{h}]" for h in _toml_header_names(name)}
+def _toml_key(key: str) -> str:
+    return key if re.fullmatch(r"[A-Za-z0-9_-]+", key) else _toml_str(key)
+
+
+def _toml_table_range(lines: List[str], headers: set) -> Optional[Tuple[int, int]]:
+    normalized = {re.sub(r"\s+", "", h) for h in headers}
     start = None
     for i, line in enumerate(lines):
-        if re.sub(r"\s+", "", line.split("#", 1)[0]) in {re.sub(r"\s+", "", h) for h in headers}:
+        if re.sub(r"\s+", "", line.split("#", 1)[0]) in normalized:
             start = i
             break
     if start is None:
-        raise FreezeError(f"Couldn't find [mcp_servers.{name}] in the TOML file to rewrite it.")
+        return None
     end = len(lines)
     for j in range(start + 1, len(lines)):
         if lines[j].lstrip().startswith("["):
             end = j
             break
+    return start, end
+
+
+def toml_set_launch(text: str, name: str, command: str, args: List[str]) -> str:
+    """Replace `command` and `args` inside the [mcp_servers.<name>] table, keeping everything else."""
+    lines = text.splitlines(keepends=True)
+    headers = {f"[{h}]" for h in _toml_header_names(name)}
+    span = _toml_table_range(lines, headers)
+    if span is None:
+        raise FreezeError(f"Couldn't find [mcp_servers.{name}] in the TOML file to rewrite it.")
+    start, end = span
     body = lines[start + 1 : end]
     new_body: List[str] = []
     k = 0
@@ -278,6 +311,54 @@ def toml_set_launch(text: str, name: str, command: str, args: List[str]) -> str:
     if not wrote_args:
         new_body.insert(1, args_line)
     if lines[start].endswith("\n") is False:
+        lines[start] += "\n"
+    return "".join(lines[: start + 1] + new_body + lines[end:])
+
+
+def toml_set_env(text: str, name: str, env: Optional[Dict[str, str]]) -> str:
+    """Set or remove `env` for [mcp_servers.<name>], supporting inline tables and .env subtables."""
+    lines = text.splitlines(keepends=True)
+    sub_headers = {f"[{h}.env]" for h in _toml_header_names(name)}
+    sub_span = _toml_table_range(lines, sub_headers)
+    if sub_span is not None:
+        sub_start, sub_end = sub_span
+        if env is None:
+            return "".join(lines[:sub_start] + lines[sub_end:])
+        if not lines[sub_start].endswith("\n"):
+            lines[sub_start] += "\n"
+        trailing = []
+        if sub_end > sub_start + 1 and lines[sub_end - 1].strip() == "":
+            trailing = [lines[sub_end - 1]]
+        new_sub = [f"{_toml_key(k)} = {_toml_str(str(v))}\n" for k, v in env.items()]
+        return "".join(lines[: sub_start + 1] + new_sub + trailing + lines[sub_end:])
+    headers = {f"[{h}]" for h in _toml_header_names(name)}
+    span = _toml_table_range(lines, headers)
+    if span is None:
+        raise FreezeError(f"Couldn't find [mcp_servers.{name}] in the TOML file to rewrite it.")
+    start, end = span
+    body = lines[start + 1 : end]
+    env_line = None if env is None else (
+        "env = { " + ", ".join(f"{_toml_key(k)} = {_toml_str(str(v))}" for k, v in env.items()) + " }\n"
+    )
+    new_body: List[str] = []
+    wrote = False
+    env_key_re = re.compile(r'^(?:env|"env"|\'env\')(?:\s*\..+)?$')
+    for line in body:
+        key = line.split("=", 1)[0].strip() if "=" in line else ""
+        if env_key_re.match(key):
+            if not wrote and env_line is not None:
+                new_body.append(env_line)
+            wrote = True
+            continue
+        new_body.append(line)
+    if not wrote and env_line is not None:
+        insert_at = len(new_body)
+        while insert_at > 0 and new_body[insert_at - 1].strip() == "":
+            insert_at -= 1
+        if insert_at > 0 and not new_body[insert_at - 1].endswith("\n"):
+            new_body[insert_at - 1] += "\n"
+        new_body.insert(insert_at, env_line)
+    if not lines[start].endswith("\n"):
         lines[start] += "\n"
     return "".join(lines[: start + 1] + new_body + lines[end:])
 

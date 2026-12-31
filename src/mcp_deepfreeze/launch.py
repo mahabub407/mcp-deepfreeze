@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -31,6 +32,7 @@ class LaunchSpec:
     options: Dict[str, object] = field(default_factory=dict)
     pinned: bool = False  # the top-level version is exact (the tree may still float)
     note: str = ""
+    env: Dict[str, str] = field(default_factory=dict)  # variables set by an env/shell wrapper
 
     @property
     def lockable(self) -> bool:
@@ -45,11 +47,268 @@ def _base(cmd: str) -> str:
     return name
 
 
-def _unwrap(command: str, args: List[str]) -> Tuple[str, List[str]]:
-    """Look through `cmd /c npx ...` (common on Windows)."""
-    if _base(command) == "cmd" and args and args[0].lower() in ("/c", "/k") and len(args) > 1:
-        return args[1], list(args[2:])
-    return command, list(args)
+_POSIX_SHELLS = {"sh", "bash", "zsh", "dash", "ash", "ksh"}
+_SHELL_VALUE_OPTS = {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}
+_ENV_ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)\Z", re.DOTALL)
+_RAW_ENV_PREFIX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_ENV_COMPLEX_FLAGS = {
+    "-i", "--ignore-environment", "-u", "--unset", "-C", "--chdir",
+    "-S", "--split-string", "-P", "--default-path", "-a", "--argv0",
+}
+_SHELL_OPERATORS = {"|", "&", ";", "<", ">", "(", ")", "`", "$", "{", "}"}
+_MAX_UNWRAP_DEPTH = 8
+
+
+def _split_simple_shell_raw(text: str) -> Tuple[Optional[List[str]], Optional[List[str]], str]:
+    """Split a simple POSIX shell command into (decoded_tokens, raw_tokens, reason)."""
+    s = text.strip()
+    if not s:
+        return [], [], ""
+    tokens: List[str] = []
+    raw_tokens: List[str] = []
+    cur: List[str] = []
+    raw_start: Optional[int] = None
+    in_single = False
+    in_double = False
+    in_token = False
+    i, n = 0, len(s)
+    while i < n:
+        ch = s[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            else:
+                cur.append(ch)
+            i += 1
+            continue
+        if in_double:
+            if ch == '"':
+                in_double = False
+                i += 1
+                continue
+            if ch == "\\":
+                if i + 1 >= n:
+                    return None, None, "trailing backslash"
+                nxt = s[i + 1]
+                if nxt == "\n":
+                    i += 2
+                    continue
+                if nxt in ('"', "\\", "$", "`"):
+                    cur.append(nxt)
+                else:
+                    cur.append("\\")
+                    cur.append(nxt)
+                i += 2
+                continue
+            if ch in ("$", "`"):
+                return None, None, "uses shell expansion"
+            cur.append(ch)
+            i += 1
+            continue
+        if ch == "'":
+            if not in_token:
+                raw_start = i
+            in_single = True
+            in_token = True
+        elif ch == '"':
+            if not in_token:
+                raw_start = i
+            in_double = True
+            in_token = True
+        elif ch == "\\":
+            if i + 1 >= n:
+                return None, None, "trailing backslash"
+            if s[i + 1] == "\n":
+                i += 2
+                continue
+            if not in_token:
+                raw_start = i
+            cur.append(s[i + 1])
+            in_token = True
+            i += 2
+            continue
+        elif ch in (" ", "\t"):
+            if in_token:
+                tokens.append("".join(cur))
+                raw_tokens.append(s[raw_start:i])
+                cur = []
+                raw_start = None
+                in_token = False
+        elif ch in ("\n", "\r"):
+            return None, None, "multiple commands"
+        elif ch in _SHELL_OPERATORS:
+            op = s[i : i + 2] if s[i : i + 2] in ("&&", "||") else ch
+            return None, None, f"uses shell syntax: {op}"
+        elif ch == "#" and not in_token:
+            return None, None, "uses shell comments"
+        elif ch == "~" and (
+            not in_token
+            or (cur and cur[-1] in ("=", ":") and _RAW_ENV_PREFIX.match(s[raw_start:i]) is not None)
+        ):
+            return None, None, "uses tilde expansion"
+        else:
+            if not in_token:
+                raw_start = i
+            cur.append(ch)
+            in_token = True
+        i += 1
+    if in_single or in_double:
+        return None, None, "unclosed quote"
+    if in_token:
+        tokens.append("".join(cur))
+        raw_tokens.append(s[raw_start:n])
+    return tokens, raw_tokens, ""
+
+
+def _split_simple_shell(text: str) -> Tuple[Optional[List[str]], str]:
+    """Split a single simple POSIX shell command, or report why it is too complex."""
+    tokens, _, reason = _split_simple_shell_raw(text)
+    return tokens, reason
+
+
+def _shell_flag_has_c(flag: str) -> Tuple[bool, bool]:
+    """Return (has_c, takes_value) for a short POSIX shell option cluster like '-lc' or '+eo'."""
+    has_c = False
+    for idx, ch in enumerate(flag[1:]):
+        if ch in ("o", "O"):
+            return has_c, idx == len(flag[1:]) - 1
+        if ch == "c":
+            has_c = True
+    return has_c, False
+
+
+def _unwrap(command: str, args: List[str]) -> Tuple[str, List[str], Dict[str, str], Dict[str, object], str]:
+    """Look through `cmd /c`, `env VAR=VAL`, and simple POSIX shell `-c` wrappers."""
+    env: Dict[str, str] = {}
+    arg_offset = 0
+    in_shell = False
+    shell_nested = False
+    shell_index: Optional[int] = None
+    for _ in range(_MAX_UNWRAP_DEPTH):
+        base = _base(command)
+        if base == "cmd" and args and args[0].lower() in ("/c", "/k") and len(args) > 1:
+            if not in_shell:
+                arg_offset += 2
+            command, args = args[1], list(args[2:])
+            continue
+        if base == "env":
+            i, n = 0, len(args)
+            while i < n:
+                a = args[i]
+                if a == "--":
+                    i += 1
+                    break
+                if a == "-":
+                    return command, args, env, {}, "started through env with -; lock or check it by hand"
+                if a.startswith("-") and len(a) > 1:
+                    flag = a.split("=", 1)[0]
+                    short_complex = (not a.startswith("--")
+                                     and any(f"-{ch}" in _ENV_COMPLEX_FLAGS for ch in a[1:]))
+                    if flag in _ENV_COMPLEX_FLAGS or short_complex:
+                        return command, args, env, {}, f"started through env with {flag}; lock or check it by hand"
+                    return command, args, env, {}, f"started through env with {a}; lock or check it by hand"
+                break
+            while i < n:
+                m = _ENV_ASSIGN.match(args[i])
+                if not m:
+                    break
+                env[m.group(1)] = m.group(2)
+                i += 1
+            if i >= n:
+                return command, args, env, {}, "env has no command to run"
+            if not in_shell:
+                arg_offset += i + 1
+            command, args = args[i], list(args[i + 1 :])
+            continue
+        if base in _POSIX_SHELLS:
+            has_c = False
+            i, n = 0, len(args)
+            while i < n:
+                a = args[i]
+                if a == "--":
+                    i += 1
+                    break
+                if a in _SHELL_VALUE_OPTS:
+                    i += 2
+                    continue
+                if a.startswith("--"):
+                    i += 1
+                    continue
+                if a.startswith(("-", "+")) and len(a) > 1:
+                    found_c, takes_value = _shell_flag_has_c(a)
+                    if found_c:
+                        has_c = True
+                    i += 2 if takes_value else 1
+                    continue
+                break
+            if not has_c:
+                break
+            if i >= n:
+                return command, args, env, {}, f"{base} -c has no command"
+            if i + 1 < n:
+                return command, args, env, {}, f"started through {base} with extra arguments; check it by hand"
+            tokens, raw_tokens, reason = _split_simple_shell_raw(args[i])
+            if tokens is None or raw_tokens is None:
+                return command, args, env, {}, f"started through {base}; command is too complex to read ({reason})"
+            if not tokens:
+                return command, args, env, {}, f"{base} -c has no command"
+            j = 0
+            while j < len(tokens):
+                if not _RAW_ENV_PREFIX.match(raw_tokens[j]):
+                    break
+                m = _ENV_ASSIGN.match(tokens[j])
+                if not m:
+                    break
+                env[m.group(1)] = m.group(2)
+                j += 1
+            if j < len(tokens) and tokens[j] == "exec":
+                j += 1
+                if j < len(tokens) and tokens[j] == "--":
+                    j += 1
+                if j < len(tokens) and tokens[j].startswith("-"):
+                    return command, args, env, {}, f"started through {base}; exec options are too complex to read"
+            if j >= len(tokens):
+                return command, args, env, {}, f"{base} -c has no command"
+            if tokens[j] == "eval":
+                return command, args, env, {}, f"started through {base}; command uses eval and is too complex to read"
+            if in_shell:
+                shell_nested = True
+            else:
+                shell_index = arg_offset + i
+                in_shell = True
+            command, args = tokens[j], tokens[j + 1 :]
+            continue
+        break
+    else:
+        return command, args, env, {}, "nested shell/env wrappers are too deep to read"
+    meta: Dict[str, object] = {
+        "arg_offset": arg_offset,
+        "in_shell": in_shell,
+        "shell_nested": shell_nested,
+        "shell_index": shell_index,
+    }
+    return command, list(args), env, meta, ""
+
+
+def rewrite_original_args(command: str, args: List[str], spec: LaunchSpec, tail: List[str]) -> List[str]:
+    """Put updated server arguments back into the original argv."""
+    if tail == spec.args:
+        return list(args)
+    if spec.options.get("_shell_nested"):
+        return list(args)
+    shell_idx = spec.options.get("_shell_index")
+    if isinstance(shell_idx, int) and 0 <= shell_idx < len(args):
+        tokens, raw_tokens, _ = _split_simple_shell_raw(args[shell_idx])
+        if tokens is not None and raw_tokens is not None:
+            if spec.args and tokens[-len(spec.args) :] != spec.args:
+                return list(args)
+            head_len = len(tokens) - len(spec.args) if spec.args else len(tokens)
+            out = list(args)
+            parts = raw_tokens[:head_len] + [shlex.quote(t) for t in tail]
+            out[shell_idx] = " ".join(parts)
+            return out
+    head = args[: len(args) - len(spec.args)] if spec.args else list(args)
+    return head + list(tail)
 
 
 # ---------------------------------------------------------------- npm ----
@@ -331,7 +590,7 @@ def split_image(image: str) -> Tuple[str, str, str, str]:
     return registry, remainder, tag or ("" if digest else "latest"), digest
 
 
-def _parse_docker(runner: str, args: List[str]) -> LaunchSpec:
+def _parse_docker(runner: str, args: List[str], image_offset: int = 0, in_shell: bool = False) -> LaunchSpec:
     if not args or args[0] not in ("run", "container"):
         return LaunchSpec(UNKNOWN, runner, note=f"{runner} without 'run'")
     start = 1
@@ -356,9 +615,10 @@ def _parse_docker(runner: str, args: List[str]) -> LaunchSpec:
     if i >= n:
         return LaunchSpec(UNKNOWN, runner, note="no image found")
     image = args[i]
+    image_index: Optional[int] = None if in_shell else image_offset + i
     return LaunchSpec(
         DOCKER, runner, [image], None, list(args[i + 1 :]),
-        {"image_index": i}, pinned="@sha256:" in image,
+        {"image_index": image_index}, pinned="@sha256:" in image,
     )
 
 
@@ -382,33 +642,45 @@ def parse(command: str, args: Optional[List[str]] = None, entry: Optional[dict] 
         return LaunchSpec(REMOTE, note="remote server; it runs elsewhere")
     if not command:
         return LaunchSpec(UNKNOWN, note="no command")
-    command, args = _unwrap(command, args)
+    command, args, env, meta, err = _unwrap(command, args)
+    if err:
+        return LaunchSpec(UNKNOWN, _base(command), note=err)
+
+    def _finish(spec: LaunchSpec) -> LaunchSpec:
+        if env:
+            spec.env = dict(env)
+        if meta.get("in_shell") and meta.get("shell_index") is not None:
+            spec.options["_shell_index"] = meta["shell_index"]
+        if meta.get("shell_nested"):
+            spec.options["_shell_nested"] = True
+        return spec
+
     joined = " ".join([command, *args]).replace("\\", "/")
     if any(m in joined for m in FROZEN_MARKERS) or any(_in_store(x) for x in [command, *args[:1]]):
-        return LaunchSpec(FROZEN, note="already runs a frozen copy")
+        return _finish(LaunchSpec(FROZEN, note="already runs a frozen copy"))
     base = _base(command)
     if base == "npx":
-        return _parse_npm_runner("npx", args)
+        return _finish(_parse_npm_runner("npx", args))
     if base == "bunx":
-        return _parse_npm_runner("bunx", args)
+        return _finish(_parse_npm_runner("bunx", args))
     if base == "pnpx":
-        return _parse_npm_runner("pnpm dlx", args)
+        return _finish(_parse_npm_runner("pnpm dlx", args))
     if base == "npm" and args[:1] and args[0] in ("exec", "x"):
-        return _parse_npm_runner("npm exec", args[1:])
+        return _finish(_parse_npm_runner("npm exec", args[1:]))
     if base == "pnpm" and args[:1] == ["dlx"]:
-        return _parse_npm_runner("pnpm dlx", args[1:])
+        return _finish(_parse_npm_runner("pnpm dlx", args[1:]))
     if base == "yarn" and args[:1] == ["dlx"]:
-        return _parse_npm_runner("yarn dlx", args[1:])
+        return _finish(_parse_npm_runner("yarn dlx", args[1:]))
     if base == "uvx":
-        return _parse_uvx("uvx", args)
+        return _finish(_parse_uvx("uvx", args))
     if base == "uv" and args[:2] == ["tool", "run"]:
-        return _parse_uvx("uv tool run", args[2:])
+        return _finish(_parse_uvx("uv tool run", args[2:]))
     if base == "uv" and args[:1] == ["run"]:
-        return LaunchSpec(LOCAL, "uv run", note="uv run uses the local project's own lock file")
+        return _finish(LaunchSpec(LOCAL, "uv run", note="uv run uses the local project's own lock file"))
     if base == "pipx" and args[:1] == ["run"]:
-        return _parse_pipx(args[1:])
+        return _finish(_parse_pipx(args[1:]))
     if base in ("docker", "podman"):
-        return _parse_docker(base, args)
+        return _finish(_parse_docker(base, args, int(meta["arg_offset"]), bool(meta["in_shell"])))
     if base in ("node", "python", "python3", "deno", "bun", "java", "go"):
-        return LaunchSpec(LOCAL, base, note="runs local code; nothing is downloaded at start")
-    return LaunchSpec(LOCAL, base, note="runs a program already on this computer")
+        return _finish(LaunchSpec(LOCAL, base, note="runs local code; nothing is downloaded at start"))
+    return _finish(LaunchSpec(LOCAL, base, note="runs a program already on this computer"))
