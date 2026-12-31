@@ -157,6 +157,9 @@ key you set elsewhere. Keys in the entry's `env` are passed to the test, and so
 is your shell's environment. Some servers open a browser to sign in when they
 start; use `--no-test` if you don't want that while locking.
 
+A server started through a login shell (`bash -lc "npx ..."`) keeps that shell
+around the frozen copy, because an app may need the PATH or keys it loads.
+
 ## Where things go
 
 ```

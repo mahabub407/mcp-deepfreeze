@@ -1,5 +1,7 @@
 import json
+import shutil
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -345,7 +347,7 @@ def test_lock_keeps_env_vars_and_restores_cleanly(registry, tmp_path, capsys):
         "plain_env": {"command": "env", "args": ["FOO=1", "npx", "-y", "env-mcp-server", "--root", "/a"]},
         "override_env": {"command": "env", "args": ["FOO=1", "npx", "-y", "env-mcp-server"],
                          "env": {"BAR": "2", "FOO": "0"}},
-        "shell_env": {"command": "bash", "args": ["-lc", "FOO=1 npx -y env-mcp-server --root /a"]},
+        "shell_env": {"command": "bash", "args": ["-c", "FOO=1 npx -y env-mcp-server --root /a"]},
     }
     cfg = write_config(tmp_path / "mcp.json", orig)
     assert main(["lock", str(cfg), "--test"]) == 0
@@ -378,7 +380,7 @@ def test_lock_keeps_env_vars_and_restores_cleanly(registry, tmp_path, capsys):
     assert restored["plain_env"] == orig["plain_env"]
     assert "env" not in restored["plain_env"]
     assert restored["override_env"] == orig["override_env"]
-    assert restored["shell_env"] == {"command": "bash", "args": ["-lc", "FOO=1 npx -y env-mcp-server --root /b"]}
+    assert restored["shell_env"] == {"command": "bash", "args": ["-c", "FOO=1 npx -y env-mcp-server --root /b"]}
     assert "env" not in restored["shell_env"]
     assert not LockIndex(cfg).servers
 
@@ -501,3 +503,95 @@ def test_toml_set_env_dotted_and_quoted_keys(tmp_path):
     assert data["mcp_servers"]["a"]["env"] == {"OLD": "1", "TWO": "2", "FOO": "1"}
     assert data["mcp_servers"]["b"]["env"] == {"OLD": "1", "BAR": "2"}
     assert "env" not in data["mcp_servers"]["c"]
+
+
+# ------------------------------------------- shells that load a profile --
+
+RUN = 'exec "$0" "$@"'
+
+
+@pytest.mark.parametrize("command,args,keep,moved", [
+    ("bash", ["-lc", "npx -y pkg --x"], ["-lc", RUN], None),
+    ("bash", ["-l", "-c", "npx -y pkg"], ["-l", "-c", RUN], None),
+    ("bash", ["--login", "-c", "npx -y pkg"], ["--login", "-c", RUN], None),
+    ("bash", ["-ic", "npx -y pkg"], ["-ic", RUN], None),
+    ("zsh", ["-c", "npx -y pkg"], ["-c", RUN], None),
+    ("bash", ["-lc", "FOO='a b' npx -y pkg"], ["-lc", "FOO='a b' \"$0\" \"$@\""], {}),
+    ("bash", ["-lc", "env FOO=1 npx -y pkg"], ["-lc", 'FOO=1 "$0" "$@"'], {}),
+    ("env", ["FOO=1", "bash", "-lc", "npx -y pkg"], ["FOO=1", "bash", "-lc", RUN], {}),
+    ("bash", ["-lc", RUN, "npx", "-y", "pkg", "--x"], ["-lc", RUN], None),
+    ("bash", ["-lc", RUN, "env", "FOO=1", "npx", "-y", "pkg"], ["-lc", RUN], {"FOO": "1"}),
+    # nothing is loaded here, so there is nothing to keep
+    ("sh", ["-c", "FOO=1 npx -y pkg"], None, {"FOO": "1"}),
+    ("bash", ["-ec", "npx -y pkg"], None, None),
+    ("bash", ["-o", "pipefail", "-c", "npx -y pkg"], None, None),
+    ("npx", ["-y", "pkg"], None, None),
+])
+def test_profile_shell_is_kept(command, args, keep, moved):
+    s = parse(command, args)
+    assert s.kind == NPM and s.packages == ["pkg"]
+    assert s.options.get("_keep") == keep
+    assert s.options.get("_move_env") == moved
+
+
+@pytest.mark.parametrize("script", ['npx "$0" "$@"', 'FOO="$0" "$@"', 'cd /srv && "$0" "$@"', 'echo hi; exec "$0" "$@"'])
+def test_other_scripts_with_arguments_stay_unknown(script):
+    assert parse("bash", ["-lc", script, "npx", "-y", "pkg"]).kind == UNKNOWN
+
+
+@needs_npm
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a login shell that reads HOME")
+def test_locked_server_still_gets_what_the_login_shell_loads(registry, tmp_path, monkeypatch, capsys):
+    """An app starts the server without the terminal's variables: only the profile has them."""
+    registry.publish("env-mcp-server", "1.0.0",
+                     {"bin": {"env-mcp-server": "server.js"}, "dependencies": {"fake-dep": "^1.0.0"}},
+                     {"server.js": (ENV_SERVER_JS, 0o755)})
+    home = tmp_path / "home"
+    home.mkdir()
+    node = Path(shutil.which("node")).parent
+    (home / ".bash_profile").write_text(f'export FOO=profile\nexport PATH="{node}:$PATH"\n')
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("FOO", raising=False)
+    orig = {
+        "plain": {"command": "bash", "args": ["-lc", "npx -y env-mcp-server --root '/a b'"]},
+        "assign": {"command": "bash", "args": ["-lc", "FOO='o k' npx -y env-mcp-server"]},
+    }
+    cfg = write_config(tmp_path / "mcp.json", orig)
+
+    def servers():
+        data = json.loads(cfg.read_text())["mcpServers"]
+        return data, [smoke_test(d["command"], d["args"], d.get("env")).server for d in data.values()]
+
+    for mode in ([], ["--mode", "run"]):
+        assert main(["lock", str(cfg), "-q", *mode]) == 0
+        data, started = servers()
+        assert started == ["env-srv profile-1.0.0", "env-srv o k-1.0.0"]
+        assert data["plain"]["command"] == "bash" and data["plain"]["args"][-2:] == ["--root", "/a b"]
+        assert "env" not in data["assign"]
+        assert main(["verify", str(cfg)]) == 0
+        assert main(["status", str(cfg), "--strict"]) == 0
+        assert parse(data["plain"]["command"], data["plain"]["args"]).kind == FROZEN
+        assert main(["restore", str(cfg)]) == 0
+        assert json.loads(cfg.read_text())["mcpServers"] == orig
+
+    # an edited server argument and a newer dependency both survive `update`
+    assert main(["lock", str(cfg), "-q"]) == 0
+    registry.publish("fake-dep", "1.0.1", {"main": "index.js"},
+                     {"index.js": ("module.exports = { version: '1.0.1' };\n", 0o644)})
+    raw = json.loads(cfg.read_text())
+    raw["mcpServers"]["plain"]["args"][-1] = "/c"
+    cfg.write_text(json.dumps(raw))
+    assert main(["update", str(cfg), "--apply"]) == 0
+    data, started = servers()
+    assert started == ["env-srv profile-1.0.1", "env-srv o k-1.0.1"]
+    assert data["plain"]["args"][-2:] == ["--root", "/c"]
+    assert main(["restore", str(cfg)]) == 0
+    assert json.loads(cfg.read_text())["mcpServers"]["plain"]["args"] == ["-lc", "npx -y env-mcp-server --root /c"]
+
+
+def test_login_shell_inside_another_shell_is_left_alone(tmp_path, capsys):
+    orig = {"s": {"command": "sh", "args": ["-c", "bash -lc 'npx -y pkg'"]}}
+    cfg = write_config(tmp_path / "mcp.json", orig)
+    main(["lock", str(cfg)])
+    assert "login shell" in capsys.readouterr().out
+    assert json.loads(cfg.read_text())["mcpServers"] == orig

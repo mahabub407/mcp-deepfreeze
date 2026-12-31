@@ -412,6 +412,9 @@ def lock_server(cfg: ClientConfig, index: LockIndex, entry: ServerEntry, opts: O
         return Outcome(entry.name, "unchanged", "the image is already pinned to a digest")
     if not spec.lockable:
         return Outcome(entry.name, "skipped", spec.note or "nothing to lock")
+    if spec.options.get("_lost_profile"):
+        return Outcome(entry.name, "skipped", "it needs a login shell that sits inside another shell; "
+                       "start the login shell directly to lock it")
     kind = spec.kind
     before = _before(opts.cooldown, opts.as_of)
     log = opts.log or (lambda m: None)
@@ -462,20 +465,28 @@ def lock_server(cfg: ClientConfig, index: LockIndex, entry: ServerEntry, opts: O
         target, tsha, got = ensure_installed(kind, staged, lsha, spec, opts.allow_scripts, log, pinned)
     command, prefix, prog = entry_command(kind, spec, target, files, entry.command)
     server_args = list(spec.args)
+    # A login shell sets the PATH and keys the server may need when an app
+    # starts it, so it stays around the frozen command.
+    keep = spec.options.get("_keep")
+
+    def in_shell(cmd: str, args: List[str]) -> Tuple[str, List[str]]:
+        return (entry.command, [*keep, cmd, *args]) if keep else (cmd, args)  # type: ignore[misc]
+
+    move_env: Dict[str, str] = spec.options.get("_move_env") or {}  # type: ignore[assignment]
     details = []
     scripts = npm.install_scripts(files) if kind == NPM else []
     merged_env = dict(entry.env)
     relock = files is not None and old is not None
-    if spec.env:
+    if move_env:
         if relock:
-            for k, v in spec.env.items():
+            for k, v in move_env.items():
                 merged_env.setdefault(k, v)
         else:
-            merged_env.update(spec.env)
+            merged_env.update(move_env)
     smoke = None
     if opts.test:
         log(f"{entry.name}: starting it once to check that it works")
-        smoke = smoke_test(command, prefix + server_args, merged_env, opts.test_timeout)
+        smoke = smoke_test(*in_shell(command, prefix + server_args), merged_env, opts.test_timeout)
         if not smoke.ok:
             outside = _client_fills_in(entry)
             if smoke.timed_out:
@@ -505,28 +516,27 @@ def lock_server(cfg: ClientConfig, index: LockIndex, entry: ServerEntry, opts: O
         details.extend(_script_notes(got))
     if opts.mode == "run":
         rcmd, rargs = _run_mode_command(index, entry.name, opts.portable)
-        new_command, new_args = rcmd, rargs + server_args
+        new_command, new_args = in_shell(rcmd, rargs + server_args)
         rec["portable"] = opts.portable
         if ephemeral_python(sys.executable) and not opts.portable:
             details.append("this copy of mcp-deepfreeze runs from a temporary cache; install it for good "
                            "(uv tool install / pipx install) before using --mode run")
     else:
         rec.update({"store": str(target), "tree_sha256": tsha})
-        new_command, new_args = command, prefix + server_args
-    if spec.env:
-        if relock and "env_before" in (old.get("original") or {}):
-            rec["original"]["env_before"] = old["original"]["env_before"]
-        else:
-            raw_env = entry.raw.get("env") if isinstance(entry.raw, dict) and isinstance(entry.raw.get("env"), dict) else None
-            rec["original"]["env_before"] = {
-                "present": raw_env is not None,
-                "replaced": {k: raw_env[k] for k in spec.env if raw_env is not None and k in raw_env},
-                "added": [k for k in spec.env if raw_env is None or k not in raw_env],
-            }
+        new_command, new_args = in_shell(command, prefix + server_args)
+    if relock and "env_before" in (old.get("original") or {}):
+        rec["original"]["env_before"] = old["original"]["env_before"]
+    elif move_env:
+        raw_env = entry.raw.get("env") if isinstance(entry.raw, dict) and isinstance(entry.raw.get("env"), dict) else None
+        rec["original"]["env_before"] = {
+            "present": raw_env is not None,
+            "replaced": {k: raw_env[k] for k in move_env if raw_env is not None and k in raw_env},
+            "added": [k for k in move_env if raw_env is None or k not in raw_env],
+        }
     rec["frozen"] = {"command": new_command, "prefix": new_args[: len(new_args) - len(server_args)]}
     index.servers[entry.name] = rec
     cfg.set_launch(entry.name, new_command, new_args)
-    if spec.env:
+    if move_env:
         cfg.set_env(entry.name, merged_env)
     return Outcome(entry.name, "locked", summary, details, smoke)
 

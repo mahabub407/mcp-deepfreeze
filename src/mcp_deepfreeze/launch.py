@@ -57,6 +57,9 @@ _ENV_COMPLEX_FLAGS = {
 }
 _SHELL_OPERATORS = {"|", "&", ";", "<", ">", "(", ")", "`", "$", "{", "}"}
 _MAX_UNWRAP_DEPTH = 8
+# `bash -lc 'exec "$0" "$@"' node server.js --flag` runs the words after the
+# script as they are, so a login shell can stay around a frozen command.
+_RUN_ARGV = '"$0" "$@"'
 
 
 def _split_simple_shell_raw(text: str) -> Tuple[Optional[List[str]], Optional[List[str]], str]:
@@ -177,6 +180,33 @@ def _shell_flag_has_c(flag: str) -> Tuple[bool, bool]:
     return has_c, False
 
 
+def _loads_profile(shell: str, flags: List[str]) -> bool:
+    """Does this shell read startup files that can set PATH or keys? Login and
+    interactive shells do, and zsh always reads ~/.zshenv."""
+    if shell == "zsh":
+        return True
+    for f in flags:
+        if f == "--login" or (f.startswith("-") and not f.startswith("--")
+                              and re.match(r"-[^oO]*[li]", f)):
+            return True
+    return False
+
+
+def _argv_script(text: str) -> Optional[Dict[str, str]]:
+    """The variables a `FOO=1 "$0" "$@"` script sets, or None for any other script."""
+    if not text.endswith(_RUN_ARGV):
+        return None
+    head = text[: -len(_RUN_ARGV)]
+    tokens, raw_tokens, _ = _split_simple_shell_raw(head)
+    if tokens is None or raw_tokens is None or head.rstrip(" \t") == head != "":
+        return None
+    if tokens[-1:] == ["exec"]:
+        tokens, raw_tokens = tokens[:-1], raw_tokens[:-1]
+    if not all(_RAW_ENV_PREFIX.match(raw) for raw in raw_tokens):
+        return None
+    return dict(t.split("=", 1) for t in tokens)  # type: ignore[misc]
+
+
 def _unwrap(command: str, args: List[str]) -> Tuple[str, List[str], Dict[str, str], Dict[str, object], str]:
     """Look through `cmd /c`, `env VAR=VAL`, and simple POSIX shell `-c` wrappers."""
     env: Dict[str, str] = {}
@@ -184,6 +214,17 @@ def _unwrap(command: str, args: List[str]) -> Tuple[str, List[str], Dict[str, st
     in_shell = False
     shell_nested = False
     shell_index: Optional[int] = None
+    top = list(args)
+    keep: Optional[List[str]] = None  # the leading args of a shell that loads a profile
+    keep_script = False               # its script still has to be written
+    script_env: Dict[str, str] = {}   # variables set inside that shell
+    move_env: Dict[str, str] = {}     # variables the config's `env` has to carry
+    lost_profile = False
+
+    def assign(key: str, value: str) -> None:
+        env[key] = value
+        (script_env if keep_script else move_env)[key] = value
+
     for _ in range(_MAX_UNWRAP_DEPTH):
         base = _base(command)
         if base == "cmd" and args and args[0].lower() in ("/c", "/k") and len(args) > 1:
@@ -212,7 +253,7 @@ def _unwrap(command: str, args: List[str]) -> Tuple[str, List[str], Dict[str, st
                 m = _ENV_ASSIGN.match(args[i])
                 if not m:
                     break
-                env[m.group(1)] = m.group(2)
+                assign(m.group(1), m.group(2))
                 i += 1
             if i >= n:
                 return command, args, env, {}, "env has no command to run"
@@ -245,6 +286,18 @@ def _unwrap(command: str, args: List[str]) -> Tuple[str, List[str], Dict[str, st
                 break
             if i >= n:
                 return command, args, env, {}, f"{base} -c has no command"
+            profile = _loads_profile(base, args[:i])
+            given = _argv_script(args[i]) if i + 1 < n and not in_shell else None
+            if given is not None:
+                if profile:
+                    keep, move_env = top[: arg_offset + i + 1], {}
+                    env.update(given)
+                else:
+                    for key, value in given.items():
+                        assign(key, value)
+                arg_offset += i + 2
+                command, args = args[i + 1], list(args[i + 2 :])
+                continue
             if i + 1 < n:
                 return command, args, env, {}, f"started through {base} with extra arguments; check it by hand"
             tokens, raw_tokens, reason = _split_simple_shell_raw(args[i])
@@ -252,6 +305,10 @@ def _unwrap(command: str, args: List[str]) -> Tuple[str, List[str], Dict[str, st
                 return command, args, env, {}, f"started through {base}; command is too complex to read ({reason})"
             if not tokens:
                 return command, args, env, {}, f"{base} -c has no command"
+            if profile and not in_shell:
+                keep, keep_script, move_env = top[: arg_offset + i], True, {}
+            elif profile and not keep_script:
+                lost_profile = True
             j = 0
             while j < len(tokens):
                 if not _RAW_ENV_PREFIX.match(raw_tokens[j]):
@@ -259,7 +316,7 @@ def _unwrap(command: str, args: List[str]) -> Tuple[str, List[str], Dict[str, st
                 m = _ENV_ASSIGN.match(tokens[j])
                 if not m:
                     break
-                env[m.group(1)] = m.group(2)
+                assign(m.group(1), m.group(2))
                 j += 1
             if j < len(tokens) and tokens[j] == "exec":
                 j += 1
@@ -286,7 +343,14 @@ def _unwrap(command: str, args: List[str]) -> Tuple[str, List[str], Dict[str, st
         "in_shell": in_shell,
         "shell_nested": shell_nested,
         "shell_index": shell_index,
+        "move_env": move_env,
+        "lost_profile": lost_profile,
     }
+    if keep is not None:
+        if keep_script:
+            assigns = [f"{k}={shlex.quote(v)}" for k, v in script_env.items()]
+            keep = keep + [" ".join([*(assigns or ["exec"]), _RUN_ARGV])]
+        meta["keep"] = keep
     return command, list(args), env, meta, ""
 
 
@@ -653,6 +717,12 @@ def parse(command: str, args: Optional[List[str]] = None, entry: Optional[dict] 
             spec.options["_shell_index"] = meta["shell_index"]
         if meta.get("shell_nested"):
             spec.options["_shell_nested"] = True
+        if meta.get("keep") is not None:
+            spec.options["_keep"] = meta["keep"]
+        if meta.get("lost_profile"):
+            spec.options["_lost_profile"] = True
+        if env:
+            spec.options["_move_env"] = meta["move_env"]
         return spec
 
     joined = " ".join([command, *args]).replace("\\", "/")
