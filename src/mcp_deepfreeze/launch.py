@@ -6,6 +6,7 @@ This module never runs anything. It only classifies the launch:
 * npm runners: npx, npm exec / npm x, pnpm dlx / pnpx, yarn dlx, bunx
 * Python runners: uvx, uv tool run, pipx run
 * containers: docker run / podman run
+* unsupported downloading runners: deno run npm:, go run module@version, uv run --with
 * everything else: a local program (nothing to lock) or unknown
 """
 
@@ -19,6 +20,7 @@ from typing import Dict, List, Optional, Tuple
 
 NPM, PYTHON, DOCKER = "npm", "python", "docker"
 FROZEN, LOCAL, REMOTE, UNKNOWN = "frozen", "local", "remote", "unknown"
+FLOATING = "floating"
 LOCKABLE = (NPM, PYTHON, DOCKER)
 
 
@@ -698,6 +700,38 @@ def _in_store(text: str) -> bool:
     return text.replace("\\", "/").startswith(store)
 
 
+def _run_target(args: List[str], value_flags: set) -> str:
+    """Return the first run operand; do not inspect script arguments."""
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            return args[i + 1] if i + 1 < len(args) else ""
+        if not arg.startswith("-"):
+            return arg
+        flag, eq, _ = arg.partition("=")
+        i += 2 if flag in value_flags and not eq else 1
+    return ""
+
+
+def _uv_run_downloads(args: List[str]) -> bool:
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--" or not arg.startswith("-"):
+            break
+        flag, eq, _ = arg.partition("=")
+        if flag in ("--with", "-w", "--with-editable", "--with-requirements"):
+            return True
+        i += 2 if flag in _UV_VALUE and not eq else 1
+    return False
+
+
+def _unsupported_runner(runner: str) -> LaunchSpec:
+    return LaunchSpec(FLOATING, runner,
+                      note=f"{runner} can download code; locking this runner is not supported yet")
+
+
 def parse(command: str, args: Optional[List[str]] = None, entry: Optional[dict] = None) -> LaunchSpec:
     """Classify one server's launch command."""
     args = [str(a) for a in (args or [])]
@@ -733,6 +767,8 @@ def parse(command: str, args: Optional[List[str]] = None, entry: Optional[dict] 
         return _finish(_parse_npm_runner("npx", args))
     if base == "bunx":
         return _finish(_parse_npm_runner("bunx", args))
+    if base == "bun" and args[:1] == ["x"]:
+        return _finish(_parse_npm_runner("bunx", args[1:]))
     if base == "pnpx":
         return _finish(_parse_npm_runner("pnpm dlx", args))
     if base == "npm" and args[:1] and args[0] in ("exec", "x"):
@@ -746,11 +782,23 @@ def parse(command: str, args: Optional[List[str]] = None, entry: Optional[dict] 
     if base == "uv" and args[:2] == ["tool", "run"]:
         return _finish(_parse_uvx("uv tool run", args[2:]))
     if base == "uv" and args[:1] == ["run"]:
+        if _uv_run_downloads(args[1:]):
+            return _finish(_unsupported_runner("uv run --with"))
         return _finish(LaunchSpec(LOCAL, "uv run", note="uv run uses the local project's own lock file"))
     if base == "pipx" and args[:1] == ["run"]:
         return _finish(_parse_pipx(args[1:]))
     if base in ("docker", "podman"):
         return _finish(_parse_docker(base, args, int(meta["arg_offset"]), bool(meta["in_shell"])))
+    if base == "deno" and args[:1] == ["run"]:
+        target = _run_target(args[1:], {"--config", "-c", "--import-map", "--lock", "--location",
+                                       "--cert", "--env-file", "--seed", "--v8-flags"})
+        if target.startswith("npm:"):
+            return _finish(_unsupported_runner("deno run npm:"))
+    if base == "go" and args[:1] == ["run"]:
+        target = _run_target(args[1:], {"-exec", "-tags", "-mod", "-modfile", "-overlay",
+                                       "-gcflags", "-asmflags", "-ldflags", "-p", "-pkgdir"})
+        if "@" in target and not target.startswith((".", "/", "\\")):
+            return _finish(_unsupported_runner("go run module@version"))
     if base in ("node", "python", "python3", "deno", "bun", "java", "go"):
         return _finish(LaunchSpec(LOCAL, base, note="runs local code; nothing is downloaded at start"))
     return _finish(LaunchSpec(LOCAL, base, note="runs a program already on this computer"))

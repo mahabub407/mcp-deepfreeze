@@ -597,3 +597,43 @@ def test_login_shell_inside_another_shell_is_left_alone(tmp_path, capsys):
     main(["lock", str(cfg)])
     assert "login shell" in capsys.readouterr().out
     assert json.loads(cfg.read_text())["mcpServers"] == orig
+
+
+@pytest.mark.parametrize("command,args", [
+    ("deno", ["run", "-A", "npm:some-server"]),
+    ("deno", ["run", "--", "npm:some-server"]),
+    ("go", ["run", "github.com/a/b@latest"]),
+    ("uv", ["run", "--with", "some-server", "some-server"]),
+    ("uv", ["run", "--python", "3.12", "--with=some-server", "some-server"]),
+])
+def test_unsupported_downloading_launches(command, args, tmp_path, capsys):
+    spec = parse(command, args)
+    assert spec.kind == "floating"
+    assert not spec.lockable
+    cfg = write_config(tmp_path / "mcp.json", {"server": {"command": command, "args": args}})
+    assert main(["status", str(cfg), "--strict", "--json"]) == 1
+    rows = json.loads(capsys.readouterr().out)
+    assert rows[0]["state"] == "floating"
+    assert main(["verify", str(cfg)]) == 1
+    assert "PROBLEM" in capsys.readouterr().out
+    assert main(["lock", str(cfg), "--dry-run"]) == 1
+    assert "NOT LOCKED" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("command,args", [
+    ("deno", ["run", "server.ts", "npm:argument"]),
+    ("bun", ["run", "start"]),
+    ("go", ["run", "./cmd/server", "github.com/a/b@latest"]),
+    ("uv", ["run", "server.py", "--with", "argument"]),
+])
+def test_local_runner_stays_local(command, args):
+    assert parse(command, args).kind == LOCAL
+
+
+def test_bun_x_uses_npm_runner():
+    spec = parse("bun", ["x", "--bun", "some-server@1.2.3", "--flag"])
+    assert spec.kind == NPM
+    assert spec.packages == ["some-server@1.2.3"]
+    assert spec.args == ["--flag"]
+    assert spec.pinned
+    assert spec.options["bun"]

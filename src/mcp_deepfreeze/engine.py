@@ -16,7 +16,7 @@ from typing import Dict, List, Optional, Tuple
 
 from . import __version__, docker, npm, pypi
 from .config import ClientConfig, ServerEntry
-from .launch import DOCKER, FROZEN, NPM, PYTHON, LaunchSpec, parse, rewrite_original_args
+from .launch import DOCKER, FLOATING, FROZEN, NPM, PYTHON, LaunchSpec, parse, rewrite_original_args
 from .smoke import SmokeResult, smoke_test
 from .util import (FreezeError, data_home, ephemeral_python, iso, manifest_changes, manifest_digest,
                    parse_cooldown, sha256_bytes, slug, tree_digest, tree_manifest, utc_now)
@@ -410,6 +410,8 @@ def lock_server(cfg: ClientConfig, index: LockIndex, entry: ServerEntry, opts: O
         return Outcome(entry.name, "unchanged", "already frozen; use `update` to move it forward")
     if spec.kind == "docker" and spec.pinned:
         return Outcome(entry.name, "unchanged", "the image is already pinned to a digest")
+    if spec.kind == FLOATING:
+        return Outcome(entry.name, "not-locked", spec.note)
     if not spec.lockable:
         return Outcome(entry.name, "skipped", spec.note or "nothing to lock")
     if spec.options.get("_lost_profile"):
@@ -556,6 +558,8 @@ def verify_server(cfg: ClientConfig, index: LockIndex, name: str, deep: bool = T
                 pin = "tag can move" if not spec.pinned else "digest pinned by hand"
             return Outcome(name, "problem" if not (spec.kind == DOCKER and spec.pinned) else "ok",
                            f"not frozen ({spec.runner}, {pin})")
+        if spec.kind == FLOATING:
+            return Outcome(name, "problem", spec.note)
         if spec.kind == FROZEN:
             return Outcome(name, "problem", "runs a frozen copy but this lock has no record of it")
         return Outcome(name, "ok", f"not lockable: {spec.note}")
